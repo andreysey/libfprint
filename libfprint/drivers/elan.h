@@ -74,13 +74,12 @@
 #define ELAN_CMD_TIMEOUT 10000
 #define ELAN_FINGER_TIMEOUT 200
 
+/* only for 0x0c6e, see elan_is_0c6e */
 /* 50 ms apart plus the time to read an image, about 30 s */
 #define ELAN_CALIBRATION_FINGER_WAITS 400
 /* about 5 s */
 #define ELAN_MAX_LIFT_POLLS 150
 #define ELAN_MAX_BAD_ANSWERS 20
-
-/* only for 0x0c6e, see elan_is_press */
 #define ELAN_PRESS_ENROLL_STAGES 15
 #define ELAN_PRESS_SCORE_THRESHOLD 100
 
@@ -125,8 +124,6 @@ static const struct elan_cmd get_image_cmd = {
   .response_len = -1,
   .response_in = ELAN_EP_IMG_IN,
   .devices = ELAN_ALL_DEV,
-  /* 0c6e drops off the bus when the image is not read completely */
-  .never_cancel = TRUE,
 };
 
 static const struct elan_cmd read_sensor_status_cmd = {

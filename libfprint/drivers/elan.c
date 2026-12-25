@@ -35,7 +35,7 @@
  * smaller. If they can't be made usable with libfprint, I might end up dropping
  * them because it's better than saying they work when they don't.
  *
- * 0x0c6e is handled differently, see elan_is_press.
+ * 0x0c6e is handled differently, see elan_is_0c6e.
  */
 
 #define FP_COMPONENT "elan"
@@ -106,9 +106,12 @@ cmp_short (const void *a, const void *b)
 /* The 150x52 sensor of 0x0c6e is used by resting the finger on it. It gets one
  * image per touch, matched with SIGFM. The levels used to detect a resting or
  * lifted finger were only measured on this model as well. All others are used
- * by swiping and matched with bozorth3. */
+ * by swiping and matched with bozorth3.
+ *
+ * Everything that was only tested on 0x0c6e has to be behind this check, so
+ * that the other models are not affected. */
 static gboolean
-elan_is_press (FpiDeviceElan *self)
+elan_is_0c6e (FpiDeviceElan *self)
 {
   return self->dev_type == ELAN_0C6E;
 }
@@ -378,7 +381,7 @@ elan_submit_image (FpImageDevice *dev)
   assembling_ctx.frame_height = self->frame_height;
   assembling_ctx.image_width = self->frame_width * 3 / 2;
 
-  if (elan_is_press (self))
+  if (elan_is_0c6e (self))
     {
       /* The finger rests, so a frame from the middle of the touch is enough. */
       struct fpi_frame *frame;
@@ -401,6 +404,16 @@ elan_submit_image (FpImageDevice *dev)
   g_slist_free_full (frames, g_free);
 
   fpi_image_device_image_captured (dev, img);
+}
+
+/* 0x0c6e drops off the bus when an image is not read completely. */
+static gboolean
+elan_cmd_can_cancel (FpiDeviceElan *self)
+{
+  if (elan_is_0c6e (self) && self->cmd->cmd == get_image_cmd.cmd)
+    return FALSE;
+
+  return !self->cmd->never_cancel;
 }
 
 static void
@@ -481,7 +494,7 @@ elan_cmd_read (FpiSsm *ssm, FpDevice *dev)
                               self->cmd->response_in,
                               response_len);
 
-  if (!self->cmd->never_cancel)
+  if (elan_cmd_can_cancel (self))
     cancellable = fpi_device_get_cancellable (dev);
 
   fpi_usb_transfer_submit (transfer, self->cmd_timeout, cancellable, elan_cmd_cb, NULL);
@@ -519,7 +532,7 @@ elan_run_cmd (FpiSsm                *ssm,
                                    ELAN_CMD_LEN,
                                    NULL);
 
-  if (!self->cmd->never_cancel)
+  if (elan_cmd_can_cancel (self))
     cancellable = fpi_device_get_cancellable (dev);
 
   fpi_usb_transfer_submit (transfer,
@@ -613,7 +626,7 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
       /* The sensor answers once there is a finger. Wait for the first touch for
        * as long as it takes; running into a timeout would be reported as a too
        * short touch. */
-      if (elan_is_press (self))
+      if (elan_is_0c6e (self))
         elan_run_cmd (ssm, dev, &pre_scan_cmd,
                       self->num_frames == 0 ? 0 : ELAN_FINGER_TIMEOUT);
       else
@@ -628,19 +641,15 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
           fpi_image_device_report_finger_status (idev, TRUE);
           elan_run_cmd (ssm, dev, &get_image_cmd, ELAN_CMD_TIMEOUT);
         }
-      else if (self->last_read &&
+      else if ((self->dev_type == ELAN_0C58 || elan_is_0c6e (self)) &&
+               self->last_read &&
                (self->last_read[0] == 0x00 || self->last_read[0] == 0xaf))
         {
           /* 0x00 - not ready
-           * 0xaf - finger removed or sensor busy
-           *
-           * These are transient states, not errors. They were first seen on
-           * 0x0c58, but 0x0c6e reports them too while the sensor settles.
-           * Retrying regardless of the model avoids turning a normal "not
-           * ready yet" answer into a fatal protocol error. */
+           * 0xaf - finger removed or sensor busy (seen on 0x0c58, 0x0c6e) */
           fpi_ssm_jump_to_state_delayed (ssm, CAPTURE_WAIT_FINGER, 10);
         }
-      else if (self->last_read &&
+      else if (elan_is_0c6e (self) && self->last_read &&
                !fpi_device_emulation_mode_enabled (FP_DEVICE (self)) &&
                ++self->bad_answers <= ELAN_MAX_BAD_ANSWERS)
         {
@@ -684,7 +693,10 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
       if (r < 0)
         {
           /* finger was on the sensor during calibration: ask for a new touch */
-          fpi_ssm_mark_failed (ssm, fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER));
+          if (elan_is_0c6e (self))
+            fpi_ssm_mark_failed (ssm, fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER));
+          else
+            fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
         }
       else if (self->num_frames < ELAN_MAX_FRAMES)
         {
@@ -692,7 +704,7 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
           self->cmd_timeout = ELAN_FINGER_TIMEOUT;
           fpi_ssm_jump_to_state (ssm, CAPTURE_WAIT_FINGER);
         }
-      else if (!elan_is_press (self))
+      else if (!elan_is_0c6e (self))
         {
           fpi_ssm_next_state (ssm);
         }
@@ -872,7 +884,7 @@ calibrate_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case CALIBRATE_CHECK_NEEDED:
-      if (elan_is_press (self) && elan_background_has_finger (self) &&
+      if (elan_is_0c6e (self) && elan_background_has_finger (self) &&
           self->calib_finger_waits < ELAN_CALIBRATION_FINGER_WAITS)
         {
           /* Calibrating now would hide this finger and make the empty sensor
