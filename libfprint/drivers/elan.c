@@ -21,23 +21,9 @@
 
 #define FP_COMPONENT "elan"
 
+#include <math.h>
 #include "drivers_api.h"
 #include "elan.h"
-
-static unsigned char
-elan_get_pixel (struct fpi_frame_asmbl_ctx *ctx,
-                struct fpi_frame *frame, unsigned int x,
-                unsigned int y)
-{
-  return frame->data[x + y * ctx->frame_width];
-}
-
-static struct fpi_frame_asmbl_ctx assembling_ctx = {
-  .frame_width = 0,
-  .frame_height = 0,
-  .image_width = 0,
-  .get_pixel = elan_get_pixel,
-};
 
 struct _FpiDeviceElan
 {
@@ -46,8 +32,6 @@ struct _FpiDeviceElan
   /* device config */
   unsigned short dev_type;
   unsigned short fw_ver;
-  void           (*process_frame) (unsigned short *raw_frame,
-                                   GSList       ** frames);
   /* end device config */
 
   /* commands */
@@ -66,16 +50,13 @@ struct _FpiDeviceElan
   unsigned char   frame_height;
   unsigned char   raw_frame_height;
   int             num_frames;
+  gboolean        image_submitted;
+  unsigned int    finger_level;
+  int             empty_frames;
   GSList         *frames;
   /* end state */
 };
 G_DEFINE_TYPE (FpiDeviceElan, fpi_device_elan, FP_TYPE_IMAGE_DEVICE);
-
-static int
-cmp_short (const void *a, const void *b)
-{
-  return (int) (*(short *) a - *(short *) b);
-}
 
 static void
 elan_dev_reset_state (FpiDeviceElan *elandev)
@@ -93,6 +74,9 @@ elan_dev_reset_state (FpiDeviceElan *elandev)
   g_slist_free_full (elandev->frames, g_free);
   elandev->frames = NULL;
   elandev->num_frames = 0;
+  elandev->image_submitted = FALSE;
+  elandev->finger_level = 0;
+  elandev->empty_frames = 0;
 }
 
 static void
@@ -147,38 +131,7 @@ elan_save_background (FpiDeviceElan *elandev)
 
 /* save a frame as part of the fingerprint image
  * background needs to have been captured for this routine to work
- * Elantech recommends 2-step non-linear normalization in order to reduce
- * 2^14 ADC resolution to 2^8 image:
- *
- * 1. background is subtracted (done here)
- *
- * 2. pixels are grouped in 3 groups by intensity and each group is mapped
- *    separately onto the normalized frame (done in elan_process_frame_*)
- *    ==== 16383     ____> ======== 255
- *                  /
- *    ----- lvl3 __/
- *                   35% pixels
- *
- *    ----- lvl2 --------> ======== 156
- *
- *                   30% pixels
- *    ----- lvl1 --------> ======== 99
- *
- *                   35% pixels
- *    ----- lvl0 __
- *                 \
- *    ======== 0    \____> ======== 0
- *
- * For some devices we don't do 2. but instead do a simple linear mapping
- * because it seems to produce better results (or at least as good):
- *    ==== 16383      ___> ======== 255
- *                   /
- *    ------ max  __/
- *
- *
- *    ------ min  __
- *                  \
- *    ======== 0     \___> ======== 0
+ * The background is subtracted here, see elan_make_press_image for the rest.
  */
 static int
 elan_save_img_frame (FpiDeviceElan *elandev)
@@ -210,114 +163,115 @@ elan_save_img_frame (FpiDeviceElan *elandev)
 
   elandev->frames = g_slist_prepend (elandev->frames, frame);
   elandev->num_frames += 1;
+  elandev->finger_level = MAX (elandev->finger_level, sum / frame_size);
   return 0;
 }
 
-static void
-elan_process_frame_linear (unsigned short *raw_frame,
-                           GSList       ** frames)
+/* The sensor can keep reporting a finger after it was lifted, so look at the
+ * image: without a finger it is close to the background. */
+static gboolean
+elan_finger_lifted (FpiDeviceElan *self)
 {
-  unsigned int frame_size =
-    assembling_ctx.frame_width * assembling_ctx.frame_height;
-  struct fpi_frame *frame =
-    g_malloc (frame_size + sizeof (struct fpi_frame));
+  unsigned int frame_size = self->frame_width * self->frame_height;
+  g_autofree unsigned short *frame = g_new (unsigned short, frame_size);
+  unsigned int sum = 0, level;
 
-  G_DEBUG_HERE ();
+  elan_save_frame (self, frame);
+  for (unsigned int i = 0; i < frame_size; i++)
+    if (frame[i] > self->background[i])
+      sum += frame[i] - self->background[i];
+  level = sum / frame_size;
 
-  unsigned short min = 0xffff, max = 0;
+  if (level * 5 < self->finger_level)
+    self->empty_frames += 1;
+  else
+    self->empty_frames = 0;
 
-  for (int i = 0; i < frame_size; i++)
-    {
-      if (raw_frame[i] < min)
-        min = raw_frame[i];
-      if (raw_frame[i] > max)
-        max = raw_frame[i];
-    }
+  fp_dbg ("waiting for lift: level %u, finger level %u", level, self->finger_level);
 
-  if (max == min)
-    {
-      memset (frame->data, 0, frame_size);
-      *frames = g_slist_prepend (*frames, frame);
-      g_return_if_reached ();
-    }
-
-  unsigned short px;
-
-  for (int i = 0; i < frame_size; i++)
-    {
-      px = raw_frame[i];
-      px = (px - min) * 0xff / (max - min);
-      frame->data[i] = (unsigned char) px;
-    }
-
-  *frames = g_slist_prepend (*frames, frame);
+  return self->empty_frames >= 3;
 }
 
 static void
-elan_process_frame_thirds (unsigned short *raw_frame,
-                           GSList       ** frames)
+elan_gaussian_blur (float *img, int w, int h, float sigma)
 {
-  G_DEBUG_HERE ();
+  int r = (int) ceilf (3 * sigma);
+  g_autofree float *k = g_new (float, 2 * r + 1);
+  g_autofree float *tmp = g_new (float, w * h);
+  float sum = 0;
 
-  unsigned int frame_size =
-    assembling_ctx.frame_width * assembling_ctx.frame_height;
-  struct fpi_frame *frame =
-    g_malloc (frame_size + sizeof (struct fpi_frame));
+  for (int i = -r; i <= r; i++)
+    sum += k[i + r] = expf (-(i * i) / (2 * sigma * sigma));
 
-  unsigned short lvl0, lvl1, lvl2, lvl3;
-  unsigned short *sorted = g_malloc (frame_size * sizeof (short));
-
-  memcpy (sorted, raw_frame, frame_size * sizeof (short));
-  qsort (sorted, frame_size, sizeof (short), cmp_short);
-  lvl0 = sorted[0];
-  lvl1 = sorted[frame_size * 3 / 10];
-  lvl2 = sorted[frame_size * 65 / 100];
-  lvl3 = sorted[frame_size - 1];
-  g_free (sorted);
-
-  /* Ensure levels are strictly monotonic to prevent division by zero */
-  lvl1 = MAX (lvl1, lvl0 + 1);
-  lvl2 = MAX (lvl2, lvl1 + 1);
-  lvl3 = MAX (lvl3, lvl2 + 1);
-
-  unsigned short px;
-
-  for (int i = 0; i < frame_size; i++)
+  /* horizontal, then vertical; the borders are mirrored */
+  for (int pass = 0; pass < 2; pass++)
     {
-      px = raw_frame[i];
-      if (lvl0 <= px && px < lvl1)
-        px = (px - lvl0) * 99 / (lvl1 - lvl0);
-      else if (lvl1 <= px && px < lvl2)
-        px = 99 + ((px - lvl1) * 56 / (lvl2 - lvl1));
-      else                      // (lvl2 <= px && px <= lvl3)
-        px = 155 + ((px - lvl2) * 100 / (lvl3 - lvl2));
-      frame->data[i] = (unsigned char) px;
+      const float *src = pass ? tmp : img;
+      float *dst = pass ? img : tmp;
+      int n = pass ? h : w;
+
+      for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+          {
+            float v = 0;
+
+            for (int i = -r; i <= r; i++)
+              {
+                int pos = (pass ? y : x) + i;
+
+                while (pos < 0 || pos >= n)
+                  pos = pos < 0 ? -pos : 2 * (n - 1) - pos;
+                v += k[i + r] * (pass ? src[x + pos * w] : src[pos + y * w]);
+              }
+            dst[x + y * w] = v / sum;
+          }
+    }
+}
+
+/* Make an image of a resting finger: average three frames from the middle of
+ * the touch and even out the local brightness and contrast. */
+static void
+elan_make_press_image (GSList *frames, int w, int h, guint8 *out)
+{
+  int size = w * h;
+  int middle = g_slist_length (frames) / 2;
+  g_autofree float *img = g_new0 (float, size);
+  g_autofree float *mean = g_new (float, size);
+  g_autofree float *dev = g_new (float, size);
+
+  for (int f = middle - 1; f <= middle + 1; f++)
+    {
+      const unsigned short *frame = g_slist_nth_data (frames, f);
+
+      for (int i = 0; i < size; i++)
+        img[i] += frame[i] / 3.0f;
     }
 
-  *frames = g_slist_prepend (*frames, frame);
+  elan_gaussian_blur (img, w, h, 0.8f);
+  memcpy (mean, img, size * sizeof (float));
+  elan_gaussian_blur (mean, w, h, 8);
+  for (int i = 0; i < size; i++)
+    {
+      img[i] -= mean[i];
+      dev[i] = img[i] * img[i];
+    }
+  elan_gaussian_blur (dev, w, h, 8);
+  for (int i = 0; i < size; i++)
+    out[i] = CLAMP (128 + 50 * img[i] / (sqrtf (dev[i]) + 1), 0, 255);
 }
 
 static void
 elan_submit_image (FpImageDevice *dev)
 {
   FpiDeviceElan *self = FPI_DEVICE_ELAN (dev);
-  GSList *raw_frames;
-  GSList *frames = NULL;
   FpImage *img;
 
   G_DEBUG_HERE ();
 
-  raw_frames = g_slist_nth (self->frames, ELAN_SKIP_LAST_FRAMES);
-
-  assembling_ctx.frame_width = self->frame_width;
-  assembling_ctx.frame_height = self->frame_height;
-  assembling_ctx.image_width = self->frame_width * 3 / 2;
-  g_slist_foreach (raw_frames, (GFunc) self->process_frame, &frames);
-  fpi_do_movement_estimation (&assembling_ctx, frames);
-  img = fpi_assemble_frames (&assembling_ctx, frames);
+  img = fp_image_new (self->frame_width, self->frame_height);
+  elan_make_press_image (self->frames, self->frame_width, self->frame_height,
+                         img->data);
   img->flags |= FPI_IMAGE_PARTIAL;
-
-  g_slist_free_full (frames, g_free);
 
   fpi_image_device_image_captured (dev, img);
 }
@@ -529,7 +483,11 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case CAPTURE_WAIT_FINGER:
-      elan_run_cmd (ssm, dev, &pre_scan_cmd, -1);
+      /* The sensor answers once there is a finger. Wait for the first touch for
+       * as long as it takes; running into a timeout would be reported as a too
+       * short touch. */
+      elan_run_cmd (ssm, dev, &pre_scan_cmd,
+                    self->num_frames == 0 ? 0 : ELAN_FINGER_TIMEOUT);
       break;
 
     case CAPTURE_READ_DATA:
@@ -563,10 +521,21 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case CAPTURE_CHECK_ENOUGH_FRAMES:
+      if (self->image_submitted)
+        {
+          /* We have our image, only waiting for the finger to be lifted. */
+          if (elan_finger_lifted (self))
+            fpi_ssm_mark_completed (ssm);
+          else
+            fpi_ssm_jump_to_state (ssm, CAPTURE_WAIT_FINGER);
+          break;
+        }
+
       r = elan_save_img_frame (self);
       if (r < 0)
         {
-          fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
+          /* finger was on the sensor during calibration: ask for a new touch */
+          fpi_ssm_mark_failed (ssm, fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER));
         }
       else if (self->num_frames < ELAN_MAX_FRAMES)
         {
@@ -576,7 +545,14 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
         }
       else
         {
-          fpi_ssm_next_state (ssm);
+          /* Submit the image right away, but keep polling until the finger is
+           * gone. Finishing here would start a recalibration with the finger
+           * still on the sensor, and the finger would end up in the background
+           * of the next capture. */
+          elan_submit_image (FP_IMAGE_DEVICE (dev));
+          self->image_submitted = TRUE;
+          self->cmd_timeout = ELAN_FINGER_TIMEOUT;
+          fpi_ssm_jump_to_state (ssm, CAPTURE_WAIT_FINGER);
         }
       break;
     }
@@ -595,7 +571,11 @@ capture_complete (FpiSsm *ssm, FpDevice *_dev, GError *error)
       (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT) &&
        fpi_ssm_get_cur_state (ssm) == CAPTURE_WAIT_FINGER))
     {
-      if (self->num_frames >= ELAN_MIN_FRAMES)
+      if (self->image_submitted)
+        {
+          fp_dbg ("finger lifted");
+        }
+      else if (self->num_frames >= ELAN_MIN_FRAMES)
         {
           elan_submit_image (dev);
         }
@@ -605,6 +585,11 @@ capture_complete (FpiSsm *ssm, FpDevice *_dev, GError *error)
                   ELAN_MIN_FRAMES, self->num_frames);
           fpi_image_device_retry_scan (dev, FP_DEVICE_RETRY_TOO_SHORT);
         }
+      g_clear_error (&error);
+    }
+  else if (g_error_matches (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER))
+    {
+      fpi_image_device_retry_scan (dev, FP_DEVICE_RETRY_REMOVE_FINGER);
       g_clear_error (&error);
     }
   else
@@ -923,14 +908,6 @@ dev_init (FpImageDevice *dev)
   /* common params */
   self->dev_type = fpi_device_get_driver_data (FP_DEVICE (dev));
   self->background = NULL;
-  self->process_frame = elan_process_frame_thirds;
-
-  switch (self->dev_type)
-    {
-    case ELAN_0907:
-      self->process_frame = elan_process_frame_linear;
-      break;
-    }
 
   fpi_image_device_open_complete (dev, NULL);
 }
@@ -1013,5 +990,5 @@ fpi_device_elan_class_init (FpiDeviceElanClass *klass)
   img_class->change_state = dev_change_state;
 
   img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
-  img_class->score_threshold = 24;
+  img_class->score_threshold = 100;
 }
