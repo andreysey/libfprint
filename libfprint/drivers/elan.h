@@ -120,6 +120,8 @@ static const struct elan_cmd get_image_cmd = {
   .response_len = -1,
   .response_in = ELAN_EP_IMG_IN,
   .devices = ELAN_ALL_DEV,
+  /* 0c6e drops off the bus when the image is not read completely */
+  .never_cancel = TRUE,
 };
 
 static const struct elan_cmd read_sensor_status_cmd = {
