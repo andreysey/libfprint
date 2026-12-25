@@ -123,6 +123,8 @@ struct _FpImageDeviceClass
   void                    (*deactivate)   (FpImageDevice *dev);
 };
 
+void fpi_image_device_set_algorithm (FpImageDevice          *self,
+                                     FpiImageDeviceAlgorithm algorithm);
 void fpi_image_device_set_score_threshold (FpImageDevice *self,
                                            gint           score_threshold);
 

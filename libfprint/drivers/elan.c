@@ -19,11 +19,45 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+/*
+ * The algorithm which libfprint uses to match fingerprints doesn't like small
+ * images like the ones these drivers produce. There's just not enough minutiae
+ * (recognizable print-specific points) on them for a reliable match. This means
+ * that unless another matching algo is found/implemented, these readers will
+ * not work as good with libfprint as they do with vendor drivers.
+ *
+ * To get bigger images the driver expects you to swipe the finger over the
+ * reader. This works quite well for readers with a rectangular 144x64 sensor.
+ * Worse than real swipe readers but good enough for day-to-day use. It needs
+ * a steady and relatively slow swipe. There are also square 96x96 sensors and
+ * I don't know whether they are in fact usable or not because I don't have one.
+ * I imagine they'd be less reliable because the resulting image is even
+ * smaller. If they can't be made usable with libfprint, I might end up dropping
+ * them because it's better than saying they work when they don't.
+ *
+ * 0x0c6e is handled differently, see elan_is_press.
+ */
+
 #define FP_COMPONENT "elan"
 
 #include <math.h>
 #include "drivers_api.h"
 #include "elan.h"
+
+static unsigned char
+elan_get_pixel (struct fpi_frame_asmbl_ctx *ctx,
+                struct fpi_frame *frame, unsigned int x,
+                unsigned int y)
+{
+  return frame->data[x + y * ctx->frame_width];
+}
+
+static struct fpi_frame_asmbl_ctx assembling_ctx = {
+  .frame_width = 0,
+  .frame_height = 0,
+  .image_width = 0,
+  .get_pixel = elan_get_pixel,
+};
 
 struct _FpiDeviceElan
 {
@@ -32,6 +66,8 @@ struct _FpiDeviceElan
   /* device config */
   unsigned short dev_type;
   unsigned short fw_ver;
+  void           (*process_frame) (unsigned short *raw_frame,
+                                   GSList       ** frames);
   /* end device config */
 
   /* commands */
@@ -61,6 +97,22 @@ struct _FpiDeviceElan
   /* end state */
 };
 G_DEFINE_TYPE (FpiDeviceElan, fpi_device_elan, FP_TYPE_IMAGE_DEVICE);
+
+static int
+cmp_short (const void *a, const void *b)
+{
+  return (int) (*(short *) a - *(short *) b);
+}
+
+/* The 150x52 sensor of 0x0c6e is used by resting the finger on it. It gets one
+ * image per touch, matched with SIGFM. The levels used to detect a resting or
+ * lifted finger were only measured on this model as well. All others are used
+ * by swiping and matched with bozorth3. */
+static gboolean
+elan_is_press (FpiDeviceElan *self)
+{
+  return self->dev_type == ELAN_0C6E;
+}
 
 static void
 elan_dev_reset_state (FpiDeviceElan *elandev)
@@ -137,7 +189,40 @@ elan_save_background (FpiDeviceElan *elandev)
 
 /* save a frame as part of the fingerprint image
  * background needs to have been captured for this routine to work
- * The background is subtracted here, see elan_make_press_image for the rest.
+ * Elantech recommends 2-step non-linear normalization in order to reduce
+ * 2^14 ADC resolution to 2^8 image:
+ *
+ * 1. background is subtracted (done here)
+ *
+ * 2. pixels are grouped in 3 groups by intensity and each group is mapped
+ *    separately onto the normalized frame (done in elan_process_frame_*)
+ *    ==== 16383     ____> ======== 255
+ *                  /
+ *    ----- lvl3 __/
+ *                   35% pixels
+ *
+ *    ----- lvl2 --------> ======== 156
+ *
+ *                   30% pixels
+ *    ----- lvl1 --------> ======== 99
+ *
+ *                   35% pixels
+ *    ----- lvl0 __
+ *                 \
+ *    ======== 0    \____> ======== 0
+ *
+ * For some devices we don't do 2. but instead do a simple linear mapping
+ * because it seems to produce better results (or at least as good):
+ *    ==== 16383      ___> ======== 255
+ *                   /
+ *    ------ max  __/
+ *
+ *
+ *    ------ min  __
+ *                  \
+ *    ======== 0     \___> ======== 0
+ *
+ * 0x0c6e skips step 2, see elan_make_press_image.
  */
 static int
 elan_save_img_frame (FpiDeviceElan *elandev)
@@ -171,6 +256,90 @@ elan_save_img_frame (FpiDeviceElan *elandev)
   elandev->num_frames += 1;
   elandev->finger_level = MAX (elandev->finger_level, sum / frame_size);
   return 0;
+}
+
+static void
+elan_process_frame_linear (unsigned short *raw_frame,
+                           GSList       ** frames)
+{
+  unsigned int frame_size =
+    assembling_ctx.frame_width * assembling_ctx.frame_height;
+  struct fpi_frame *frame =
+    g_malloc (frame_size + sizeof (struct fpi_frame));
+
+  G_DEBUG_HERE ();
+
+  unsigned short min = 0xffff, max = 0;
+
+  for (int i = 0; i < frame_size; i++)
+    {
+      if (raw_frame[i] < min)
+        min = raw_frame[i];
+      if (raw_frame[i] > max)
+        max = raw_frame[i];
+    }
+
+  if (max == min)
+    {
+      memset (frame->data, 0, frame_size);
+      *frames = g_slist_prepend (*frames, frame);
+      g_return_if_reached ();
+    }
+
+  unsigned short px;
+
+  for (int i = 0; i < frame_size; i++)
+    {
+      px = raw_frame[i];
+      px = (px - min) * 0xff / (max - min);
+      frame->data[i] = (unsigned char) px;
+    }
+
+  *frames = g_slist_prepend (*frames, frame);
+}
+
+static void
+elan_process_frame_thirds (unsigned short *raw_frame,
+                           GSList       ** frames)
+{
+  G_DEBUG_HERE ();
+
+  unsigned int frame_size =
+    assembling_ctx.frame_width * assembling_ctx.frame_height;
+  struct fpi_frame *frame =
+    g_malloc (frame_size + sizeof (struct fpi_frame));
+
+  unsigned short lvl0, lvl1, lvl2, lvl3;
+  unsigned short *sorted = g_malloc (frame_size * sizeof (short));
+
+  memcpy (sorted, raw_frame, frame_size * sizeof (short));
+  qsort (sorted, frame_size, sizeof (short), cmp_short);
+  lvl0 = sorted[0];
+  lvl1 = sorted[frame_size * 3 / 10];
+  lvl2 = sorted[frame_size * 65 / 100];
+  lvl3 = sorted[frame_size - 1];
+  g_free (sorted);
+
+  /* Ensure levels are strictly monotonic to prevent division by zero */
+  lvl1 = MAX (lvl1, lvl0 + 1);
+  lvl2 = MAX (lvl2, lvl1 + 1);
+  lvl3 = MAX (lvl3, lvl2 + 1);
+
+  unsigned short px;
+
+  for (int i = 0; i < frame_size; i++)
+    {
+      px = raw_frame[i];
+      if (lvl0 <= px && px < lvl1)
+        px = (px - lvl0) * 99 / (lvl1 - lvl0);
+      else if (lvl1 <= px && px < lvl2)
+        px = 99 + ((px - lvl1) * 56 / (lvl2 - lvl1));
+      else                      // (lvl2 <= px && px <= lvl3)
+        px = 155 + ((px - lvl2) * 100 / (lvl3 - lvl2));
+      frame->data[i] = (unsigned char) px;
+    }
+
+  *frames = g_slist_prepend (*frames, frame);
 }
 
 /* The sensor can keep reporting a finger after it was lifted, so look at the
@@ -270,14 +439,33 @@ static void
 elan_submit_image (FpImageDevice *dev)
 {
   FpiDeviceElan *self = FPI_DEVICE_ELAN (dev);
+  GSList *raw_frames;
+  GSList *frames = NULL;
   FpImage *img;
 
   G_DEBUG_HERE ();
 
-  img = fp_image_new (self->frame_width, self->frame_height);
-  elan_make_press_image (self->frames, self->frame_width, self->frame_height,
-                         img->data);
+  if (elan_is_press (self))
+    {
+      img = fp_image_new (self->frame_width, self->frame_height);
+      elan_make_press_image (self->frames, self->frame_width,
+                             self->frame_height, img->data);
+      img->flags |= FPI_IMAGE_PARTIAL;
+      fpi_image_device_image_captured (dev, img);
+      return;
+    }
+
+  raw_frames = g_slist_nth (self->frames, ELAN_SKIP_LAST_FRAMES);
+
+  assembling_ctx.frame_width = self->frame_width;
+  assembling_ctx.frame_height = self->frame_height;
+  assembling_ctx.image_width = self->frame_width * 3 / 2;
+  g_slist_foreach (raw_frames, (GFunc) self->process_frame, &frames);
+  fpi_do_movement_estimation (&assembling_ctx, frames);
+  img = fpi_assemble_frames (&assembling_ctx, frames);
   img->flags |= FPI_IMAGE_PARTIAL;
+
+  g_slist_free_full (frames, g_free);
 
   fpi_image_device_image_captured (dev, img);
 }
@@ -492,8 +680,11 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
       /* The sensor answers once there is a finger. Wait for the first touch for
        * as long as it takes; running into a timeout would be reported as a too
        * short touch. */
-      elan_run_cmd (ssm, dev, &pre_scan_cmd,
-                    self->num_frames == 0 ? 0 : ELAN_FINGER_TIMEOUT);
+      if (elan_is_press (self))
+        elan_run_cmd (ssm, dev, &pre_scan_cmd,
+                      self->num_frames == 0 ? 0 : ELAN_FINGER_TIMEOUT);
+      else
+        elan_run_cmd (ssm, dev, &pre_scan_cmd, -1);
       break;
 
     case CAPTURE_READ_DATA:
@@ -567,6 +758,10 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
           /* quickly stop if finger is removed */
           self->cmd_timeout = ELAN_FINGER_TIMEOUT;
           fpi_ssm_jump_to_state (ssm, CAPTURE_WAIT_FINGER);
+        }
+      else if (!elan_is_press (self))
+        {
+          fpi_ssm_next_state (ssm);
         }
       else
         {
@@ -744,7 +939,7 @@ calibrate_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case CALIBRATE_CHECK_NEEDED:
-      if (elan_background_has_finger (self) &&
+      if (elan_is_press (self) && elan_background_has_finger (self) &&
           self->calib_finger_waits < ELAN_CALIBRATION_FINGER_WAITS)
         {
           /* Calibrating now would hide this finger and make the empty sensor
@@ -960,6 +1155,14 @@ dev_init (FpImageDevice *dev)
   /* common params */
   self->dev_type = fpi_device_get_driver_data (FP_DEVICE (dev));
   self->background = NULL;
+  self->process_frame = elan_process_frame_thirds;
+
+  switch (self->dev_type)
+    {
+    case ELAN_0907:
+      self->process_frame = elan_process_frame_linear;
+      break;
+    }
 
   fpi_image_device_open_complete (dev, NULL);
 }
@@ -1022,18 +1225,36 @@ static void
 fpi_device_elan_init (FpiDeviceElan *self)
 {
 }
+
+static void
+fpi_device_elan_constructed (GObject *object)
+{
+  FpDevice *dev = FP_DEVICE (object);
+
+  G_OBJECT_CLASS (fpi_device_elan_parent_class)->constructed (object);
+
+  if (fpi_device_get_driver_data (dev) == ELAN_0C6E)
+    {
+      fpi_device_set_scan_type (dev, FP_SCAN_TYPE_PRESS);
+      fpi_device_set_nr_enroll_stages (dev, ELAN_PRESS_ENROLL_STAGES);
+      fpi_image_device_set_algorithm (FP_IMAGE_DEVICE (dev), FPI_DEVICE_ALGO_SIGFM);
+      fpi_image_device_set_score_threshold (FP_IMAGE_DEVICE (dev), ELAN_PRESS_SCORE_THRESHOLD);
+    }
+}
+
 static void
 fpi_device_elan_class_init (FpiDeviceElanClass *klass)
 {
   FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
   FpImageDeviceClass *img_class = FP_IMAGE_DEVICE_CLASS (klass);
 
+  G_OBJECT_CLASS (klass)->constructed = fpi_device_elan_constructed;
+
   dev_class->id = "elan";
   dev_class->full_name = "ElanTech Fingerprint Sensor";
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = elan_id_table;
-  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
-  dev_class->nr_enroll_stages = 15;
+  dev_class->scan_type = FP_SCAN_TYPE_SWIPE;
 
   img_class->img_open = dev_init;
   img_class->img_close = dev_deinit;
@@ -1041,6 +1262,5 @@ fpi_device_elan_class_init (FpiDeviceElanClass *klass)
   img_class->deactivate = dev_deactivate;
   img_class->change_state = dev_change_state;
 
-  img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
-  img_class->score_threshold = 100;
+  img_class->score_threshold = 24;
 }

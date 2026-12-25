@@ -370,6 +370,26 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
 /* Private API */
 
 /**
+ * fpi_image_device_set_algorithm:
+ * @self: a #FpImageDevice imaging fingerprint device
+ * @algorithm: the matching algorithm to use
+ *
+ * Select the matching algorithm. This is only needed for drivers that support
+ * devices with different properties, and has to happen before the device is
+ * opened.
+ */
+void
+fpi_image_device_set_algorithm (FpImageDevice          *self,
+                                FpiImageDeviceAlgorithm algorithm)
+{
+  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
+
+  g_return_if_fail (FP_IS_IMAGE_DEVICE (self));
+
+  priv->algorithm = (FpiPrintType) algorithm;
+}
+
+/**
  * fpi_image_device_set_score_threshold:
  * @self: a #FpImageDevice imaging fingerprint device
  * @score_threshold: BZ3 threshold to use
