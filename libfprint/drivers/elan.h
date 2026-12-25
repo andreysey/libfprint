@@ -73,6 +73,12 @@
 #define ELAN_CMD_TIMEOUT 10000
 #define ELAN_FINGER_TIMEOUT 200
 
+/* 50 ms apart plus the time to read an image, about 30 s */
+#define ELAN_CALIBRATION_FINGER_WAITS 400
+/* about 5 s */
+#define ELAN_MAX_LIFT_POLLS 150
+#define ELAN_MAX_BAD_ANSWERS 20
+
 G_DECLARE_FINAL_TYPE (FpiDeviceElan, fpi_device_elan, FPI, DEVICE_ELAN,
                       FpImageDevice);
 

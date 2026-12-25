@@ -53,6 +53,10 @@ struct _FpiDeviceElan
   gboolean        image_submitted;
   unsigned int    finger_level;
   int             empty_frames;
+  int             lift_polls;
+  int             bad_answers;
+  int             calib_finger_waits;
+  gboolean        force_calibration;
   GSList         *frames;
   /* end state */
 };
@@ -77,6 +81,8 @@ elan_dev_reset_state (FpiDeviceElan *elandev)
   elandev->image_submitted = FALSE;
   elandev->finger_level = 0;
   elandev->empty_frames = 0;
+  elandev->lift_polls = 0;
+  elandev->bad_answers = 0;
 }
 
 static void
@@ -510,6 +516,15 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
            * ready yet" answer into a fatal protocol error. */
           fpi_ssm_jump_to_state_delayed (ssm, CAPTURE_WAIT_FINGER, 10);
         }
+      else if (self->last_read &&
+               !fpi_device_emulation_mode_enabled (FP_DEVICE (self)) &&
+               ++self->bad_answers <= ELAN_MAX_BAD_ANSWERS)
+        {
+          /* Seen right after the sensor was reset, ask again. */
+          fp_dbg ("unexpected answer 0x%02x while waiting for a finger",
+                  self->last_read[0]);
+          fpi_ssm_jump_to_state_delayed (ssm, CAPTURE_WAIT_FINGER, 50);
+        }
       else
         {
           /* XXX: The timeout is emulated incorrectly, resulting in a zero byte read. */
@@ -525,7 +540,17 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
         {
           /* We have our image, only waiting for the finger to be lifted. */
           if (elan_finger_lifted (self))
-            fpi_ssm_mark_completed (ssm);
+            {
+              fpi_ssm_mark_completed (ssm);
+            }
+          else if (++self->lift_polls >= ELAN_MAX_LIFT_POLLS)
+            {
+              /* Either a finger resting for long or a bad calibration that
+               * looks like one. Calibrate again, which waits for the finger. */
+              fp_dbg ("no lift detected, forcing calibration");
+              self->force_calibration = TRUE;
+              fpi_ssm_mark_completed (ssm);
+            }
           else
             fpi_ssm_jump_to_state (ssm, CAPTURE_WAIT_FINGER);
           break;
@@ -653,6 +678,21 @@ elan_need_calibration (FpiDeviceElan *elandev)
   return delta > ELAN_CALIBRATION_MAX_DELTA ? 1 : 0;
 }
 
+/* A finger makes the image much brighter than the calibration mean. */
+static gboolean
+elan_background_has_finger (FpiDeviceElan *self)
+{
+  unsigned int calib_mean = self->last_read[0] * 0xff + self->last_read[1];
+  unsigned int frame_size = self->frame_width * self->frame_height;
+  unsigned int bg_mean = 0;
+
+  for (unsigned int i = 0; i < frame_size; i++)
+    bg_mean += self->background[i];
+  bg_mean /= frame_size;
+
+  return bg_mean > calib_mean + ELAN_CALIBRATION_MAX_DELTA;
+}
+
 enum calibrate_states {
   CALIBRATE_GET_BACKGROUND,
   CALIBRATE_SAVE_BACKGROUND,
@@ -704,8 +744,19 @@ calibrate_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case CALIBRATE_CHECK_NEEDED:
-      if (elan_need_calibration (self))
+      if (elan_background_has_finger (self) &&
+          self->calib_finger_waits < ELAN_CALIBRATION_FINGER_WAITS)
         {
+          /* Calibrating now would hide this finger and make the empty sensor
+           * look like a finger. Wait until it is lifted. The limit is there
+           * in case the sensor really is that far off. */
+          self->calib_finger_waits += 1;
+          fp_dbg ("finger on the sensor, calibration delayed");
+          fpi_ssm_jump_to_state_delayed (ssm, CALIBRATE_GET_BACKGROUND, 50);
+        }
+      else if (elan_need_calibration (self) || self->force_calibration)
+        {
+          self->force_calibration = FALSE;
           self->calib_status = 0;
           fpi_ssm_next_state (ssm);
         }
@@ -786,6 +837,7 @@ elan_calibrate (FpiDeviceElan *self)
   g_return_if_fail (!self->active);
   self->active = TRUE;
   self->calib_atts_left = ELAN_CALIBRATION_ATTEMPTS (self->dev_type);
+  self->calib_finger_waits = 0;
 
   FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (self), calibrate_run_state,
                              CALIBRATE_NUM_STATES);
