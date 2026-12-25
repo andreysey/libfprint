@@ -82,6 +82,13 @@
 #define ELAN_MAX_BAD_ANSWERS 20
 #define ELAN_PRESS_ENROLL_STAGES 15
 #define ELAN_PRESS_SCORE_THRESHOLD 100
+/* Part of the sensor the finger has to cover, in percent. Taken from recorded
+ * touches with parts of them hidden: below 30% none was recognized anymore, and
+ * enrolled touches below 70% matched clearly less often. */
+#define ELAN_COVERAGE_BLOCK 10
+#define ELAN_COVERAGE_MIN_CONTRAST 150
+#define ELAN_MIN_COVERAGE_ENROLL 70
+#define ELAN_MIN_COVERAGE_IDENTIFY 30
 
 G_DECLARE_FINAL_TYPE (FpiDeviceElan, fpi_device_elan, FPI, DEVICE_ELAN,
                       FpImageDevice);

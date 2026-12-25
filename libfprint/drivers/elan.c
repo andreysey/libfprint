@@ -367,6 +367,59 @@ elan_finger_lifted (FpiDeviceElan *self)
   return self->empty_frames >= 3;
 }
 
+/* How much of the sensor shows ridges, in percent of its blocks. */
+static unsigned int
+elan_get_coverage (const unsigned short *frame, unsigned int width, unsigned int height)
+{
+  const unsigned int size = ELAN_COVERAGE_BLOCK;
+  const guint64 n = size * size;
+  const guint64 min_contrast = ELAN_COVERAGE_MIN_CONTRAST;
+  unsigned int covered = 0, blocks = 0;
+
+  for (unsigned int y = 0; y + size <= height; y += size)
+    for (unsigned int x = 0; x + size <= width; x += size)
+      {
+        guint64 sum = 0, sum_sq = 0;
+
+        for (unsigned int i = 0; i < n; i++)
+          {
+            guint64 px = frame[x + i % size + (y + i / size) * width];
+
+            sum += px;
+            sum_sq += px * px;
+          }
+
+        /* standard deviation > min_contrast, without the square root */
+        if (n * sum_sq - sum * sum > min_contrast * min_contrast * n * n)
+          covered += 1;
+        blocks += 1;
+      }
+
+  return blocks ? covered * 100 / blocks : 0;
+}
+
+/* A touch that covers too little is not worth matching, and even less worth
+ * saving: it would make the enrolled print worse for good. */
+static gboolean
+elan_coverage_ok (FpiDeviceElan *self)
+{
+  FpiDeviceAction action = fpi_device_get_current_action (FP_DEVICE (self));
+  unsigned int coverage, needed;
+
+  if (action == FPI_DEVICE_ACTION_ENROLL)
+    needed = ELAN_MIN_COVERAGE_ENROLL;
+  else if (action == FPI_DEVICE_ACTION_IDENTIFY)
+    needed = ELAN_MIN_COVERAGE_IDENTIFY;
+  else
+    return TRUE;
+
+  coverage = elan_get_coverage (g_slist_nth_data (self->frames, self->num_frames / 2),
+                                self->frame_width, self->frame_height);
+  fp_dbg ("finger covers %u%% of the sensor, %u%% needed", coverage, needed);
+
+  return coverage >= needed;
+}
+
 static void
 elan_submit_image (FpImageDevice *dev)
 {
@@ -376,6 +429,12 @@ elan_submit_image (FpImageDevice *dev)
   FpImage *img;
 
   G_DEBUG_HERE ();
+
+  if (elan_is_0c6e (self) && !elan_coverage_ok (self))
+    {
+      fpi_image_device_retry_scan (dev, FP_DEVICE_RETRY_CENTER_FINGER);
+      return;
+    }
 
   assembling_ctx.frame_width = self->frame_width;
   assembling_ctx.frame_height = self->frame_height;
