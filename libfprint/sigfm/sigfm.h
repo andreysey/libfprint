@@ -33,6 +33,14 @@ SigfmImgInfo * sigfm_extract (const SigfmPix * pix,
                               int              height);
 
 /**
+ * @brief Like sigfm_extract, but keeps finer details. Meant for
+ * sigfm_match_rigid
+ */
+SigfmImgInfo * sigfm_extract_fine (const SigfmPix * pix,
+                                   int              width,
+                                   int              height);
+
+/**
  * @brief Destroy an SigfmImgInfo
  * @warning Call this instead of free() or you will get UB!
  * @param info SigfmImgInfo to destroy
@@ -47,6 +55,19 @@ void sigfm_free_info (SigfmImgInfo * info);
  * @return int Score of how closely they match, values <0 indicate error, 0 means always reject
  */
 int sigfm_match_score (SigfmImgInfo * frame,
+                       SigfmImgInfo * enrolled);
+
+/**
+ * @brief Count the details that one shift and rotation of the finger explains
+ *
+ * Unlike sigfm_match_score this is a number of points, not of pairs of pairs,
+ * so it needs a much lower threshold.
+ *
+ * @param frame Print to be checked
+ * @param enrolled Canonical print to verify against
+ * @return int Number of matching points, values <0 indicate error
+ */
+int sigfm_match_rigid (SigfmImgInfo * frame,
                        SigfmImgInfo * enrolled);
 
 /**

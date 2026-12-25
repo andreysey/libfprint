@@ -125,6 +125,8 @@ struct _FpImageDeviceClass
 
 void fpi_image_device_set_algorithm (FpImageDevice          *self,
                                      FpiImageDeviceAlgorithm algorithm);
+void fpi_image_device_set_sigfm_rigid (FpImageDevice *self,
+                                       gboolean       rigid);
 void fpi_image_device_set_score_threshold (FpImageDevice *self,
                                            gint           score_threshold);
 

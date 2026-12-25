@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "fpi-image.h"
 #include "fpi-print.h"
 #define FP_COMPONENT "image_device"
 #include "fpi-log.h"
@@ -340,6 +341,7 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
                                                 priv->score_threshold, &error);
           else if (priv->algorithm == FPI_PRINT_SIGFM)
             match_result = fpi_print_sigfm_match (template, print,
+                                                  priv->sigfm_rigid,
                                                   priv->score_threshold, &error);
 
           if (match_result == FPI_MATCH_SUCCESS)
@@ -387,6 +389,26 @@ fpi_image_device_set_algorithm (FpImageDevice          *self,
   g_return_if_fail (FP_IS_IMAGE_DEVICE (self));
 
   priv->algorithm = (FpiPrintType) algorithm;
+}
+
+/**
+ * fpi_image_device_set_sigfm_rigid:
+ * @self: a #FpImageDevice imaging fingerprint device
+ * @rigid: whether to match by a common shift and rotation
+ *
+ * With #FPI_DEVICE_ALGO_SIGFM, extract finer details and count those that one
+ * shift and rotation explains. The score is on another scale then, so set the
+ * threshold as well. Off by default.
+ */
+void
+fpi_image_device_set_sigfm_rigid (FpImageDevice *self,
+                                  gboolean       rigid)
+{
+  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
+
+  g_return_if_fail (FP_IS_IMAGE_DEVICE (self));
+
+  priv->sigfm_rigid = rigid;
 }
 
 /**
@@ -522,6 +544,8 @@ fpi_image_device_image_captured (FpImageDevice *self, FpImage *image)
     }
   else
     {
+      if (priv->sigfm_rigid)
+        image->flags |= FPI_IMAGE_SIGFM_FINE;
       fp_image_extract_sigfm_info (image,
                                    fpi_device_get_cancellable (FP_DEVICE (self)),
                                    fpi_image_device_minutiae_detected, self);

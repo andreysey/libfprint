@@ -30,6 +30,7 @@
  * @FPI_IMAGE_H_FLIPPED: the image is horizontally flipped
  * @FPI_IMAGE_COLORS_INVERTED: the colours are inverted
  * @FPI_IMAGE_PARTIAL: the image is a partial scan
+ * @FPI_IMAGE_SIGFM_FINE: extract finer details for #FPI_PRINT_SIGFM
  *
  * Flags used in an #FpImage structure to describe the contained image.
  * This is useful for image drivers as they can simply set these flags and
@@ -41,6 +42,7 @@ typedef enum {
   FPI_IMAGE_H_FLIPPED       = 1 << 1,
   FPI_IMAGE_COLORS_INVERTED = 1 << 2,
   FPI_IMAGE_PARTIAL         = 1 << 3,
+  FPI_IMAGE_SIGFM_FINE      = 1 << 4,
 } FpiImageFlags;
 
 /**

@@ -52,6 +52,22 @@ constexpr auto distance_match = 0.75;
 constexpr auto length_match = 0.05;
 constexpr auto angle_match = 0.05;
 constexpr auto min_match = 5;
+
+/* sigfm_extract_fine and sigfm_match_rigid */
+constexpr auto fine_sigma = 1.1;
+constexpr auto fine_contrast = 0.03;
+constexpr auto rigid_distance_match = 0.9f;
+constexpr auto rigid_length_match = 0.08f; /* a finger is not resized */
+constexpr auto rigid_min_length = 12.f;    /* px, for a usable direction */
+constexpr auto rigid_min_cos = 0.7f;       /* about 45 degrees */
+constexpr auto rigid_max_error = 3.f;      /* px */
+constexpr auto rigid_min_spacing = 2.f;    /* px, closer points count once */
+constexpr auto rigid_enough = 50;
+
+struct point_pair {
+    cv::Point2f frame;
+    cv::Point2f enrolled;
+};
 struct match {
     cv::Point2i p1;
     cv::Point2i p2;
@@ -115,6 +131,95 @@ SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height)
         return info;
     } catch(...) {
         return nullptr;
+    }
+}
+
+SigfmImgInfo* sigfm_extract_fine(const SigfmPix* pix, int width, int height)
+{
+    try {
+        const cv::Mat img(height, width, CV_8UC1, (void*)pix);
+
+        std::vector<cv::KeyPoint> pts;
+        cv::Mat descs;
+        cv::SIFT::create(0, 3, fine_contrast, 10, fine_sigma)
+            ->detectAndCompute(img, cv::Mat(), pts, descs);
+
+        return new SigfmImgInfo{pts, descs};
+    } catch(...) {
+        return nullptr;
+    }
+}
+
+int sigfm_match_rigid(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
+{
+    try {
+        std::vector<std::vector<cv::DMatch>> candidates;
+        cv::BFMatcher::create()->knnMatch(frame->descriptors, enrolled->descriptors,
+                                          candidates, 2);
+
+        std::vector<point_pair> pairs;
+        for (const auto& c : candidates) {
+            if (c.size() == 2 &&
+                c[0].distance < rigid_distance_match * c[1].distance) {
+                pairs.push_back({frame->keypoints.at(c[0].queryIdx).pt,
+                                 enrolled->keypoints.at(c[0].trainIdx).pt});
+            }
+        }
+
+        /* Every two pairs suggest a shift and rotation. Find the one that most
+         * other pairs agree with. */
+        std::size_t best = 0;
+        std::vector<point_pair> agreeing;
+        for (std::size_t i = 0; i < pairs.size(); i++) {
+            for (std::size_t j = i + 1; j < pairs.size(); j++) {
+                const cv::Point2f a = pairs[j].frame - pairs[i].frame;
+                const cv::Point2f b = pairs[j].enrolled - pairs[i].enrolled;
+                const float length_a = std::hypot(a.x, a.y);
+                const float length_b = std::hypot(b.x, b.y);
+
+                if (length_a < rigid_min_length || length_b < rigid_min_length ||
+                    std::fabs(length_a - length_b) >
+                        rigid_length_match * std::max(length_a, length_b)) {
+                    continue;
+                }
+
+                const float cos = a.dot(b) / (length_a * length_b);
+                const float sin = (a.x * b.y - a.y * b.x) / (length_a * length_b);
+                if (cos < rigid_min_cos) {
+                    continue;
+                }
+
+                agreeing.clear();
+                for (const auto& p : pairs) {
+                    const cv::Point2f from = p.frame - pairs[i].frame;
+                    const cv::Point2f to = p.enrolled - pairs[i].enrolled;
+                    const cv::Point2f error{cos * from.x - sin * from.y - to.x,
+                                            sin * from.x + cos * from.y - to.y};
+                    if (error.dot(error) > rigid_max_error * rigid_max_error) {
+                        continue;
+                    }
+
+                    const bool counted = std::any_of(
+                        agreeing.begin(), agreeing.end(), [&](const point_pair& o) {
+                            const cv::Point2f d1 = o.frame - p.frame;
+                            const cv::Point2f d2 = o.enrolled - p.enrolled;
+                            constexpr auto min_sq = rigid_min_spacing * rigid_min_spacing;
+                            return d1.dot(d1) < min_sq || d2.dot(d2) < min_sq;
+                        });
+                    if (!counted) {
+                        agreeing.push_back(p);
+                    }
+                }
+                best = std::max(best, agreeing.size());
+                if (best >= rigid_enough) {
+                    return best;
+                }
+            }
+        }
+        return best;
+    }
+    catch (...) {
+        return -1;
     }
 }
 

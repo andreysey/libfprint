@@ -53,7 +53,8 @@ FpiMatchResult fpi_print_bz3_match (FpPrint *print_template,
                                     GError **error);
 
 FpiMatchResult fpi_print_sigfm_match (FpPrint * template, FpPrint * print,
-                                      gint score_threshold, GError * *error);
+                                      gboolean rigid, gint score_threshold,
+                                      GError * *error);
 
 /* Helpers to encode metadata into user ID strings. */
 gchar * fpi_print_generate_user_id (FpPrint * print);

@@ -80,8 +80,8 @@
 /* about 5 s */
 #define ELAN_MAX_LIFT_POLLS 150
 #define ELAN_MAX_BAD_ANSWERS 20
-#define ELAN_PRESS_ENROLL_STAGES 15
-#define ELAN_PRESS_SCORE_THRESHOLD 100
+#define ELAN_PRESS_ENROLL_STAGES 30
+#define ELAN_PRESS_SCORE_THRESHOLD 10
 /* Part of the sensor the finger has to cover, in percent. Taken from recorded
  * touches with parts of them hidden: below 30% none was recognized anymore, and
  * enrolled touches below 70% matched clearly less often. */

@@ -1243,6 +1243,7 @@ fpi_device_elan_constructed (GObject *object)
       fpi_device_set_scan_type (dev, FP_SCAN_TYPE_PRESS);
       fpi_device_set_nr_enroll_stages (dev, ELAN_PRESS_ENROLL_STAGES);
       fpi_image_device_set_algorithm (FP_IMAGE_DEVICE (dev), FPI_DEVICE_ALGO_SIGFM);
+      fpi_image_device_set_sigfm_rigid (FP_IMAGE_DEVICE (dev), TRUE);
       fpi_image_device_set_score_threshold (FP_IMAGE_DEVICE (dev), ELAN_PRESS_SCORE_THRESHOLD);
     }
 }

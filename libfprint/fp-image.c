@@ -174,6 +174,7 @@ typedef struct
   guchar            * image;
   gint                width;
   gint                height;
+  gboolean            fine;
   GAsyncReadyCallback user_cb;
 } ExtractSigfmData;
 
@@ -316,7 +317,10 @@ fp_image_sigfm_extract_thread_func (GTask * task, void * src_obj,
   ExtractSigfmData * data = task_data;
   GTimer * timer = g_timer_new ();
 
-  data->sigfm_info = sigfm_extract (data->image, data->width, data->height);
+  if (data->fine)
+    data->sigfm_info = sigfm_extract_fine (data->image, data->width, data->height);
+  else
+    data->sigfm_info = sigfm_extract (data->image, data->width, data->height);
   g_timer_stop (timer);
   fp_dbg ("sigfm extract completed in %f secs", g_timer_elapsed (timer, NULL));
   g_timer_destroy (timer);
@@ -541,6 +545,7 @@ fp_image_extract_sigfm_info (FpImage * self, GCancellable * cancellable,
   memcpy (data->image, self->data, self->width * self->height);
   data->width = self->width;
   data->height = self->height;
+  data->fine = (self->flags & FPI_IMAGE_SIGFM_FINE) != 0;
   data->user_cb = callback;
 
   g_task_set_task_data (task, data,

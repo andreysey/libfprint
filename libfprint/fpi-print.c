@@ -290,6 +290,7 @@ fpi_print_bz3_match (FpPrint *print_template,
  * fpi_print_sigfm_match:
  * @template: A #FpPrint containing one or more prints
  * @print: A newly scanned #FpPrint to test
+ * @rigid: Use sigfm_match_rigid() instead of sigfm_match_score()
  * @score_threshold: The BZ3 match threshold
  * @error: Return location for error
  *
@@ -303,7 +304,7 @@ fpi_print_bz3_match (FpPrint *print_template,
  */
 FpiMatchResult
 fpi_print_sigfm_match (FpPrint * template, FpPrint * print,
-                       gint score_threshold, GError ** error)
+                       gboolean rigid, gint score_threshold, GError ** error)
 {
   if (template->type != FPI_PRINT_SIGFM)
     {
@@ -317,7 +318,8 @@ fpi_print_sigfm_match (FpPrint * template, FpPrint * print,
   for (int i = 0; i != template->prints->len; ++i)
     {
       SigfmImgInfo * pinfo = g_ptr_array_index (template->prints, i);
-      int score = sigfm_match_score (pinfo, against);
+      int score = rigid ? sigfm_match_rigid (against, pinfo) :
+                  sigfm_match_score (pinfo, against);
       if (score < 0)
         {
           *error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,

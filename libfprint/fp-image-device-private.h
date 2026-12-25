@@ -38,6 +38,7 @@ typedef struct
 
   gint                score_threshold;
   FpiPrintType        algorithm;
+  gboolean            sigfm_rigid;
 } FpImageDevicePrivate;
 
 
