@@ -40,7 +40,6 @@
 
 #define FP_COMPONENT "elan"
 
-#include <math.h>
 #include "drivers_api.h"
 #include "elan.h"
 
@@ -221,8 +220,6 @@ elan_save_background (FpiDeviceElan *elandev)
  *    ------ min  __
  *                  \
  *    ======== 0     \___> ======== 0
- *
- * 0x0c6e skips step 2, see elan_make_press_image.
  */
 static int
 elan_save_img_frame (FpiDeviceElan *elandev)
@@ -368,74 +365,6 @@ elan_finger_lifted (FpiDeviceElan *self)
 }
 
 static void
-elan_gaussian_blur (float *img, int w, int h, float sigma)
-{
-  int r = (int) ceilf (3 * sigma);
-  g_autofree float *k = g_new (float, 2 * r + 1);
-  g_autofree float *tmp = g_new (float, w * h);
-  float sum = 0;
-
-  for (int i = -r; i <= r; i++)
-    sum += k[i + r] = expf (-(i * i) / (2 * sigma * sigma));
-
-  /* horizontal, then vertical; the borders are mirrored */
-  for (int pass = 0; pass < 2; pass++)
-    {
-      const float *src = pass ? tmp : img;
-      float *dst = pass ? img : tmp;
-      int n = pass ? h : w;
-
-      for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-          {
-            float v = 0;
-
-            for (int i = -r; i <= r; i++)
-              {
-                int pos = (pass ? y : x) + i;
-
-                while (pos < 0 || pos >= n)
-                  pos = pos < 0 ? -pos : 2 * (n - 1) - pos;
-                v += k[i + r] * (pass ? src[x + pos * w] : src[pos + y * w]);
-              }
-            dst[x + y * w] = v / sum;
-          }
-    }
-}
-
-/* Make an image of a resting finger: average three frames from the middle of
- * the touch and even out the local brightness and contrast. */
-static void
-elan_make_press_image (GSList *frames, int w, int h, guint8 *out)
-{
-  int size = w * h;
-  int middle = g_slist_length (frames) / 2;
-  g_autofree float *img = g_new0 (float, size);
-  g_autofree float *mean = g_new (float, size);
-  g_autofree float *dev = g_new (float, size);
-
-  for (int f = middle - 1; f <= middle + 1; f++)
-    {
-      const unsigned short *frame = g_slist_nth_data (frames, f);
-
-      for (int i = 0; i < size; i++)
-        img[i] += frame[i] / 3.0f;
-    }
-
-  elan_gaussian_blur (img, w, h, 0.8f);
-  memcpy (mean, img, size * sizeof (float));
-  elan_gaussian_blur (mean, w, h, 8);
-  for (int i = 0; i < size; i++)
-    {
-      img[i] -= mean[i];
-      dev[i] = img[i] * img[i];
-    }
-  elan_gaussian_blur (dev, w, h, 8);
-  for (int i = 0; i < size; i++)
-    out[i] = CLAMP (128 + 50 * img[i] / (sqrtf (dev[i]) + 1), 0, 255);
-}
-
-static void
 elan_submit_image (FpImageDevice *dev)
 {
   FpiDeviceElan *self = FPI_DEVICE_ELAN (dev);
@@ -445,24 +374,28 @@ elan_submit_image (FpImageDevice *dev)
 
   G_DEBUG_HERE ();
 
-  if (elan_is_press (self))
-    {
-      img = fp_image_new (self->frame_width, self->frame_height);
-      elan_make_press_image (self->frames, self->frame_width,
-                             self->frame_height, img->data);
-      img->flags |= FPI_IMAGE_PARTIAL;
-      fpi_image_device_image_captured (dev, img);
-      return;
-    }
-
-  raw_frames = g_slist_nth (self->frames, ELAN_SKIP_LAST_FRAMES);
-
   assembling_ctx.frame_width = self->frame_width;
   assembling_ctx.frame_height = self->frame_height;
   assembling_ctx.image_width = self->frame_width * 3 / 2;
-  g_slist_foreach (raw_frames, (GFunc) self->process_frame, &frames);
-  fpi_do_movement_estimation (&assembling_ctx, frames);
-  img = fpi_assemble_frames (&assembling_ctx, frames);
+
+  if (elan_is_press (self))
+    {
+      /* The finger rests, so a frame from the middle of the touch is enough. */
+      struct fpi_frame *frame;
+
+      self->process_frame (g_slist_nth_data (self->frames, self->num_frames / 2),
+                           &frames);
+      frame = frames->data;
+      img = fp_image_new (self->frame_width, self->frame_height);
+      memcpy (img->data, frame->data, self->frame_width * self->frame_height);
+    }
+  else
+    {
+      raw_frames = g_slist_nth (self->frames, ELAN_SKIP_LAST_FRAMES);
+      g_slist_foreach (raw_frames, (GFunc) self->process_frame, &frames);
+      fpi_do_movement_estimation (&assembling_ctx, frames);
+      img = fpi_assemble_frames (&assembling_ctx, frames);
+    }
   img->flags |= FPI_IMAGE_PARTIAL;
 
   g_slist_free_full (frames, g_free);
@@ -1160,6 +1093,7 @@ dev_init (FpImageDevice *dev)
   switch (self->dev_type)
     {
     case ELAN_0907:
+    case ELAN_0C6E:
       self->process_frame = elan_process_frame_linear;
       break;
     }
